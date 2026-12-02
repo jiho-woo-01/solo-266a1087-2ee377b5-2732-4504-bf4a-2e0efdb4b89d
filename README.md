@@ -11,7 +11,7 @@
 
 服务自带 `/control` 控制面，可以用 API 请求**手动决定每一次本地建盘、删卷的结果**
 （建成 / 失败 / 迟到建成 / 删除失败重试 / 删除成功），并附 `scripts/demo.sh` 一键演示
-和 `scripts/selftest.py` 端到端自测（54 项断言）。
+和 `scripts/selftest.py` 端到端自测（72 项断言）。
 
 ---
 
@@ -132,7 +132,7 @@ zone.held_gib == Σ size(attempt where attempt.capacity_held == True)
 | GET | `/control/delete-ops` | 删卷操作列表 |
 | POST | `/control/create-ops/{op_id}/resolve` | **控制建盘结果** `{outcome:"created"|"failed", error?}` |
 | POST | `/control/delete-ops/{op_id}/resolve` | **控制删卷结果** `{outcome:"deleted"|"failed", error?}` |
-| POST | `/control/scenarios/late-switch` | 一键脚本化“换区+旧卷迟到”场景 |
+| POST | `/control/scenarios/late-switch` | 一键脚本化“换区+旧卷迟到”场景（脚本自管本场演练的建/删结果，不受全局 policy 影响） |
 | POST | `/control/reset` | 清空全部演练/操作/卷与台账（演示可重复） |
 | GET | `/control/snapshot` | 全量调试快照 |
 
@@ -259,6 +259,26 @@ curl -X PUT $B/control/policy -H 'Content-Type: application/json' \
   -d '{"create_mode":"manual","delete_mode":"manual"}'   # 恢复手动控制
 ```
 
+#### 脚本演练与全局策略的边界
+
+场景生成的演练标记 `auto_resolve_ops=false`：它的**建盘结果、换区建的第二个盘、
+以及迟到旧卷的删卷结果全部只由脚本（或显式 control 调用）给出**，因此：
+
+- 即使全局策略是 `create_mode=success`，首卷也不会在请求超时前被自动建成并绑定；
+- 即使全局策略是 `delete_mode=failure`，迟到卷的删除也不会被自动策略判失败而卡住
+  容量回收；脚本会跟踪每一次重试产生的**新** delete op，并在 `delete_delay_seconds`
+  后确认为 `deleted`，直到首区容量归还；
+- 普通 `POST /api/v1/drills` 的建盘/删卷（含用户 `DELETE /drills/{id}`）**照常**走全局
+  策略，不受影响；
+- 脚本内所有等待都由请求参数驱动（上限 300s），不会因固定的 20s/30s 截止而漏发回执。
+
+#### 普通供盘与脚本演练并发
+
+```bash
+# 同一服务上同时跑普通供盘（走全局 auto 策略）与脚本演练（自管结果）
+bash scripts/parallel.sh
+```
+
 ---
 
 ## 5. 并发与容量超配的验证方式
@@ -311,9 +331,15 @@ CreateVolume 轮询、超时换区与孤儿卷 GC；`app/simcloud.py` 的 contro
   才归还旧区容量；
 - 建盘/删卷期间同区有余量可继续受理；`DELETE /drills/{id}` 绑定卷删除链路；
 - `/control` 全套结果控制端点 + 自动策略 + 一键脚本场景 + reset/snapshot；
+- **脚本演练与全局策略隔离**：场景演练的建盘/换区建盘/迟到卷删卷操作为
+  `auto_resolve=false`，只由脚本或显式 control 调用给结果；普通建盘与用户删卷照常
+  执行全局 `create_mode` / `delete_mode`；
+- **脚本等待按请求参数驱动**：超时、迟到、删卷确认延时均无固定截止，长等待也会发回执；
+  首区按请求超时，场景固定 `zones[0]` 为首个尝试；
 - `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`requirements.txt`；
 - `scripts/demo.sh`（curl 引导演示）、`scripts/jsonpath.py`、
-  `scripts/selftest.py`（54 项断言，stdlib HTTP 客户端，支持 `--spawn` / `--base-url`）；
+  `scripts/selftest.py`（72 项断言，stdlib HTTP 客户端，支持 `--spawn` / `--base-url`）；
+- `scripts/parallel.sh`（普通供盘与脚本演练并发跑同一服务的演示）；
 - `examples/k8s-statefulset.yaml` 与本 README。
 
 **已验证（在本沙箱内真实运行）：**
@@ -325,10 +351,19 @@ CreateVolume 轮询、超时换区与孤儿卷 GC；`app/simcloud.py` 的 contro
   （`vol-055ae9b85919 @ az-b`）→旧 az-a 卷迟到→自动删→`az-a held=0`、
   `az-b held=10`，以及删卷失败→新 dop 重试→删除成功；
 - `python3 scripts/selftest.py --spawn`（自启 30GiB 双区临时服务）：
-  **54 passed, 0 failed**，其中 Phase 2 即题目要求的“换区后旧卷迟到”精确断言
+  **72 passed, 0 failed**，其中 Phase 2 即题目要求的“换区后旧卷迟到”精确断言
   （含容量在删除确认前后的取值、卷状态、绑定不回退、history 顺序）；
 - `python3 scripts/selftest.py --base-url http://127.0.0.1:8000`
-  （对 Compose 配置的 20GiB 服务）：同样 **54 passed, 0 failed**；
+  （对 Compose 配置的 20GiB 服务）：同样 **72 passed, 0 failed**；
+- `bash scripts/parallel.sh`（Compose 同款 20GiB 服务）：普通供盘与脚本演练**同时提交**，
+  全局 `create/delete=success` 下普通盘自动绑定、脚本演练仍在请求超时后换区、
+  迟到首卷由脚本确认删除，`az-a held=0`、普通盘删除后 `az-b held=10`；
+- 场景在全局 `create_mode=success` + `delete_mode=failure` 下实测：首卷 0.3s 时仍为
+  `creating`（未被自动建成），2s 请求超时后换到 az-b；迟到卷删除重试由脚本确认，
+  `delete_failures=0`，`az-a held=0`；
+- 长等待（`create_timeout_seconds=2.0`、`late_success_delay_seconds=21.0`，均超过旧脚本
+  的 20s/30s 固定截止）实测：按请求 2s 超时换区，21s 后仍发出迟到建成回执，删除确认后
+  `az-a held=0`；
 - 并发Phase 实测 5 并发（30GiB）恰好 3 受理/2 个 409，4 并发（20GiB）恰好
   2 受理/2 个 409，结束时 `held == capacity`；
 - 服务日志中无 traceback（仅有预期的 `LATE volume ...` WARNING）。
@@ -353,6 +388,7 @@ CreateVolume 轮询、超时换区与孤儿卷 GC；`app/simcloud.py` 的 contro
 docker compose up --build
 # 终端 B
 bash scripts/demo.sh
+bash scripts/parallel.sh        # 普通供盘 + 脚本演练并发
 python3 scripts/selftest.py --base-url http://127.0.0.1:8000
 ```
 
@@ -367,6 +403,7 @@ CREATE_TIMEOUT_SECONDS=2 DELETE_RETRY_DELAY_SECONDS=1 \
 
 # 终端 B：演示与自测
 bash scripts/demo.sh                                              # 默认 BASE_URL=http://127.0.0.1:8000
+bash scripts/parallel.sh                                          # 普通供盘 + 脚本演练并发
 python3 scripts/selftest.py --base-url http://127.0.0.1:8000
 # 或完全自包含、自动启停临时服务：
 python3 scripts/selftest.py --spawn

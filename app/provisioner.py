@@ -34,9 +34,25 @@ EXHAUSTED_REASON = (
 )
 
 
-async def submit_drill(rt: Runtime, payload: DrillCreate) -> Drill:
-    """Create the drill record + first attempt and arm its supervisor."""
-    drill = await rt.store.create_drill(payload)
+async def submit_drill(
+    rt: Runtime,
+    payload: DrillCreate,
+    *,
+    auto_resolve_ops: bool = True,
+    preferred_zone: str | None = None,
+) -> Drill:
+    """Create the drill record + first attempt and arm its supervisor.
+
+    ``auto_resolve_ops=False`` is used by scripted scenarios: every create /
+    delete operation of the drill then stays pending until the script (or an
+    explicit control call) resolves it, regardless of the global policy.
+    ``preferred_zone`` pins the first attempt to the scenario's first zone.
+    """
+    drill = await rt.store.create_drill(
+        payload,
+        auto_resolve_ops=auto_resolve_ops,
+        preferred_zone=preferred_zone,
+    )
     rt.store.spawn(run_supervisor(rt, drill.id))
     return drill
 
@@ -61,7 +77,10 @@ async def _failover_or_wait(
     cancelled/reset while waiting for capacity.
     """
     store = rt.store
-    nxt = await store.start_failover(drill_id, reason=reason)
+    auto_resolve = store.drill_auto_resolve(drill_id)
+    nxt = await store.start_failover(
+        drill_id, reason=reason, auto_resolve=auto_resolve
+    )
     if nxt is not None:
         return "next", nxt
 
@@ -150,7 +169,11 @@ async def _wait_for_candidate(rt: Runtime, drill_id: str) -> Attempt | None:
         drill = rt.store.get_drill(drill_id)
         if drill.status == "cancelled":
             return None
-        nxt = await rt.store.start_failover(drill_id, reason="capacity_freed")
+        nxt = await rt.store.start_failover(
+            drill_id,
+            reason="capacity_freed",
+            auto_resolve=rt.store.drill_auto_resolve(drill_id),
+        )
         if nxt is not None:
             return nxt
         await asyncio.sleep(rt.settings.wait_poll_seconds)
@@ -240,10 +263,14 @@ async def delete_volume_with_retry(
     """
     store = rt.store
     cloud = rt.cloud
+    # Only the drill's own cleanup (late volume of a scripted run) is script
+    # owned. A user-initiated DELETE of a bound volume is an ordinary delete
+    # and keeps following the global policy.
+    auto_resolve = store.drill_auto_resolve(drill_id) if mode == "superseded" else True
     dop = initial_dop
     while True:
         if dop is None:
-            dop = cloud.start_delete(volume)
+            dop = cloud.start_delete(volume, auto_resolve=auto_resolve)
             await store.record_delete_started(drill_id, attempt_id, dop.id)
 
         await dop.event.wait()
@@ -259,5 +286,5 @@ async def delete_volume_with_retry(
         await store.record_delete_failure(drill_id, attempt_id, dop.error)
         await asyncio.sleep(rt.settings.delete_retry_delay_seconds)
         volume = cloud.volumes[volume.id]
-        dop = cloud.start_delete(volume)
+        dop = cloud.start_delete(volume, auto_resolve=auto_resolve)
         await store.record_delete_started(drill_id, attempt_id, dop.id)

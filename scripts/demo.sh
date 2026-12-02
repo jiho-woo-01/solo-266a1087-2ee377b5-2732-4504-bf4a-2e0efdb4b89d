@@ -220,11 +220,15 @@ cat <<'EOF'
   curl -X PUT http://127.0.0.1:8000/control/policy -H 'Content-Type: application/json' \
     -d '{"create_mode":"success","create_delay_seconds":0.2,"delete_mode":"success","delete_delay_seconds":0.1}'
 
-  # One-call scripted late-switch scenario (server drives the whole timing):
+  # One-call scripted late-switch scenario (server drives the whole timing;
+  # the script owns this drill's create/delete results, ignoring the policy):
   curl -X POST http://127.0.0.1:8000/control/scenarios/late-switch \
     -H 'Content-Type: application/json' \
     -d '{"size_gib":10,"create_timeout_seconds":1.0,"late_success_delay_seconds":2.2}'
 
-  # Full automated assertions (47+ checks, spawns its own server):
+  # Ordinary provisioning + scripted drill concurrently on the same server:
+  bash scripts/parallel.sh
+
+  # Full automated assertions (72 checks, spawns its own server):
   python3 scripts/selftest.py --spawn
 EOF

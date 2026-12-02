@@ -40,6 +40,9 @@ class CreateOperation:
     volume_id: Optional[str] = None
     error: Optional[str] = None
     resolved_at: Optional[float] = None
+    # False when a caller (e.g. the scripted late-switch scenario) owns this
+    # operation's result and no automatic policy may resolve it.
+    auto_resolve: bool = True
     event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def to_dict(self) -> dict:
@@ -51,6 +54,7 @@ class CreateOperation:
             "status": self.status,
             "volume_id": self.volume_id,
             "error": self.error,
+            "auto_resolve": self.auto_resolve,
             "created_at": self.created_at,
             "resolved_at": self.resolved_at,
         }
@@ -65,6 +69,7 @@ class DeleteOperation:
     status: str = "pending"  # pending | deleted | failed
     error: Optional[str] = None
     resolved_at: Optional[float] = None
+    auto_resolve: bool = True
     event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def to_dict(self) -> dict:
@@ -75,6 +80,7 @@ class DeleteOperation:
             "zone": self.zone,
             "status": self.status,
             "error": self.error,
+            "auto_resolve": self.auto_resolve,
             "created_at": self.created_at,
             "resolved_at": self.resolved_at,
         }
@@ -136,9 +142,15 @@ class SimCloud:
         task.add_done_callback(self._auto_tasks.discard)
 
     # ------------------------------------------------------------- create path
-    def start_create(self, zone: str, size_gib: int) -> CreateOperation:
+    def start_create(
+        self, zone: str, size_gib: int, *, auto_resolve: bool = True
+    ) -> CreateOperation:
         op = CreateOperation(
-            id=_new_id("cop"), zone=zone, size_gib=size_gib, created_at=time.time()
+            id=_new_id("cop"),
+            zone=zone,
+            size_gib=size_gib,
+            created_at=time.time(),
+            auto_resolve=auto_resolve,
         )
         self.create_ops[op.id] = op
         self._schedule_auto_create(op)
@@ -146,7 +158,7 @@ class SimCloud:
 
     def _schedule_auto_create(self, op: CreateOperation) -> None:
         policy = self.policy
-        if policy.create_mode == "manual":
+        if not op.auto_resolve or policy.create_mode == "manual":
             return
 
         async def _auto_resolve() -> None:
@@ -196,7 +208,9 @@ class SimCloud:
         return op
 
     # ------------------------------------------------------------- delete path
-    def start_delete(self, volume: Volume) -> DeleteOperation:
+    def start_delete(
+        self, volume: Volume, *, auto_resolve: bool = True
+    ) -> DeleteOperation:
         if volume.state == "deleted":
             raise CloudConflict(f"volume {volume.id} is already deleted")
         dop = DeleteOperation(
@@ -204,6 +218,7 @@ class SimCloud:
             volume_id=volume.id,
             zone=volume.zone,
             created_at=time.time(),
+            auto_resolve=auto_resolve,
         )
         self.delete_ops[dop.id] = dop
         volume.state = "deleting"
@@ -213,7 +228,7 @@ class SimCloud:
 
     def _schedule_auto_delete(self, dop: DeleteOperation, volume: Volume) -> None:
         policy = self.policy
-        if policy.delete_mode == "manual":
+        if not dop.auto_resolve or policy.delete_mode == "manual":
             return
 
         async def _auto_resolve() -> None:

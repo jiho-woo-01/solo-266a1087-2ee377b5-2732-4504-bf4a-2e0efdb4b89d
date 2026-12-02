@@ -59,6 +59,6 @@ class PolicyUpdate(BaseModel):
 
 class LateSwitchScenarioRequest(BaseModel):
     size_gib: int = Field(default=10, gt=0, le=10240)
-    create_timeout_seconds: float = Field(default=1.2, ge=0.2, le=60)
-    late_success_delay_seconds: float = Field(default=3.0, ge=0.0, le=120)
-    delete_delay_seconds: float = Field(default=0.2, ge=0.0, le=120)
+    create_timeout_seconds: float = Field(default=1.2, ge=0.2, le=300)
+    late_success_delay_seconds: float = Field(default=3.0, ge=0.0, le=300)
+    delete_delay_seconds: float = Field(default=0.2, ge=0.0, le=300)

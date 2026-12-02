@@ -480,6 +480,137 @@ def test_scripted_scenario(client: Client, size: int):
           f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
 
 
+def test_scripted_scenario_under_auto_policy(client: Client, size: int):
+    print("\n== Phase 4b: scripted scenario immune to global auto policy ==")
+    client.post("/control/reset")
+    # A global create=success would bind the first volume before the drill
+    # timeout, and delete=failure would stall the late-volume cleanup forever.
+    st, _ = client.put("/control/policy", {
+        "create_mode": "success", "create_delay_seconds": 0.05,
+        "delete_mode": "failure", "delete_delay_seconds": 0.05})
+    check("auto success/failure policy installed", st == 200)
+
+    st, p = client.post("/control/scenarios/late-switch", {
+        "size_gib": size,
+        "create_timeout_seconds": 1.0,
+        "late_success_delay_seconds": 2.2,
+        "delete_delay_seconds": 0.2,
+    })
+    check("scenario accepted while global auto policy is active", st == 201, f"{st} {p}")
+    did = p["drill"]["drill_id"]
+    check("script-owned drill opts out of the global policy",
+          p["drill"]["auto_resolve_ops"] is False, f"{p['drill'].get('auto_resolve_ops')}")
+
+    # 0.3s after submission the auto-create policy would have fired (0.05s);
+    # with the script owning the ops the first attempt must still be creating.
+    time.sleep(0.3)
+    d = get_drill(client, did)
+    check("global auto success did NOT bind the first zone volume early",
+          d["attempts"][0]["state"] == "creating" and d["status"] == "provisioning",
+          f"state={d['attempts'][0]['state']} status={d['status']}")
+
+    def scenario_done():
+        d = get_drill(client, did)
+        if d["status"] == "bound" and d["attempts"][0]["state"] == "cleaned":
+            return d
+        if d["status"] == "failed":
+            return d
+        return None
+    d = wait_for(scenario_done, timeout=25, what="scripted scenario under auto policy")
+    a0, a1 = d["attempts"][0], d["attempts"][1]
+    check("first attempt still timed out in az-a and new attempt bound in az-b",
+          a0["state"] == "cleaned" and a0["zone"] == "az-a"
+          and a1["state"] == "bound" and a1["zone"] == "az-b"
+          and d["bound_zone"] == "az-b" and d["bound_attempt_id"] == a1["attempt_id"],
+          f"a0={a0['state']} a1={a1['state']} bound={d['bound_zone']}")
+    check("script confirmed the late delete (no auto-policy delete failures)",
+          a0["delete_failures"] == 0 and len(a0["delete_op_ids"]) == 1,
+          f"failures={a0['delete_failures']} ops={a0['delete_op_ids']}")
+    zones = zone_map(client)
+    check("capacity recovered: az-a free, az-b holds the bound volume",
+          zones["az-a"]["held_gib"] == 0 and zones["az-b"]["held_gib"] == size,
+          f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
+
+    # Ordinary operations still honour the global policy: a normal drill's
+    # create is auto-resolved (success) without any control call.
+    st, p = client.post("/api/v1/drills", {
+        "name": "selftest-auto-still-on", "zones": ["az-b"], "size_gib": size,
+        "create_timeout_seconds": 10})
+    ordinary = wait_drill_status(client, p["drill"]["drill_id"], "bound", timeout=10)
+    check("ordinary drill still binds via the global auto-success policy",
+          ordinary["bound_zone"] == "az-b", f"bound={ordinary['bound_zone']}")
+    check("ordinary operations keep auto_resolve enabled",
+          ordinary["auto_resolve_ops"] is True)
+
+    # Deleting the ordinary bound volume is an ordinary delete: it must still
+    # be resolved by the global auto policy, not held for the script. Switch
+    # the policy to auto-success first (it was failure above for the script).
+    client.put("/control/policy", {
+        "create_mode": "success", "create_delay_seconds": 0.05,
+        "delete_mode": "success", "delete_delay_seconds": 0.05})
+    st, _ = client.delete(f"/api/v1/drills/{ordinary['drill_id']}")
+    check("DELETE ordinary bound drill starts deletion", st == 200, f"{st}")
+    deleted = wait_drill_status(client, ordinary["drill_id"], "deleted", timeout=10)
+    check("ordinary bound-volume delete follows the global auto policy",
+          deleted["status"] == "deleted")
+
+    client.put("/control/policy", {
+        "create_mode": "manual", "delete_mode": "manual"})
+    client.post("/control/reset")
+
+
+def test_scripted_scenario_long_waits(client: Client, size: int):
+    print("\n== Phase 4c: long waits still receive their scripted resolves ==")
+    client.post("/control/reset")
+    # Both waits exceed the short deadlines of the old script (20s for the
+    # second attempt, 30s for the delete) and the drill timeout is pinned to
+    # the request value (default server timeout is 1.5s here).
+    st, p = client.post("/control/scenarios/late-switch", {
+        "size_gib": size,
+        "create_timeout_seconds": 2.0,
+        "late_success_delay_seconds": 21.0,
+        "delete_delay_seconds": 1.0,
+    })
+    check("long-wait scenario accepted", st == 201, f"{st} {p}")
+    did = p["drill"]["drill_id"]
+    check("drill uses the requested create timeout, not the server default",
+          p["drill"]["create_timeout_seconds"] == 2.0,
+          f"{p['drill']['create_timeout_seconds']}")
+
+    time.sleep(0.5)
+    d = get_drill(client, did)
+    check("first zone attempt pending before the requested timeout",
+          len(d["attempts"]) == 1 and d["attempts"][0]["state"] == "creating",
+          f"{[(a['zone'], a['state']) for a in d['attempts']]}")
+
+    # Failover must happen at ~2s (request timeout), not at the 1.5s default.
+    failover_at = wait_for(
+        lambda: (lambda dd: dd["attempts"][1] if len(dd["attempts"]) >= 2 else None)(
+            get_drill(client, did)),
+        timeout=10, what="failover after requested timeout",
+    )
+    elapsed = failover_at["created_at"] - d["attempts"][0]["created_at"]
+    check("first zone timed out per the requested 2s timeout",
+          failover_at["zone"] == "az-b" and failover_at["reason"] == "create_timeout"
+          and 1.8 <= elapsed <= 3.0,
+          f"zone={failover_at['zone']} elapsed={elapsed:.2f}s")
+
+    def scenario_done():
+        d = get_drill(client, did)
+        if d["status"] == "bound" and d["attempts"][0]["state"] == "cleaned":
+            return d
+        return None
+    d = wait_for(scenario_done, timeout=45, what="long-wait scenario completion")
+    check("late success after 21s was still resolved and cleaned up",
+          d["bound_zone"] == "az-b" and d["attempts"][0]["delete_failures"] == 0
+          and d["attempts"][0]["delete_op_ids"],
+          f"bound={d['bound_zone']} att0={d['attempts'][0]['state']}")
+    zones = zone_map(client)
+    check("long-wait scenario returned first-zone capacity",
+          zones["az-a"]["held_gib"] == 0 and zones["az-b"]["held_gib"] == size,
+          f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
+
+
 def test_policy_auto_mode_and_errors(client: Client, size: int):
     print("\n== Phase 5: automatic policy mode + error mappings ==")
     client.post("/control/reset")
@@ -514,6 +645,11 @@ def test_policy_auto_mode_and_errors(client: Client, size: int):
     st, p = client.post("/api/v1/drills", {
         "zones": ["az-a"], "size_gib": 100000})
     check("PVC size above schema max -> 422", st == 422, f"{st}")
+    st, p = client.post("/control/scenarios/late-switch", {
+        "size_gib": size, "create_timeout_seconds": 2.0,
+        "late_success_delay_seconds": 2.0})
+    check("scenario with late delay <= timeout -> 400 INVALID_SCENARIO",
+          st == 400 and p["error"]["code"] == "INVALID_SCENARIO", f"{st} {p}")
 
 
 def main() -> int:
@@ -553,6 +689,8 @@ def main() -> int:
         test_create_failure_failover(client, size)
         test_deletion_window_and_retry(client, size)
         test_scripted_scenario(client, size)
+        test_scripted_scenario_under_auto_policy(client, size)
+        test_scripted_scenario_long_waits(client, size)
         test_policy_auto_mode_and_errors(client, size)
         client.post("/control/reset")
     except AssertionError as exc:

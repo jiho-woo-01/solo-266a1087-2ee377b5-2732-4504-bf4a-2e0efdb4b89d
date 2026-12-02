@@ -103,6 +103,9 @@ class Drill:
     size_gib: int
     create_timeout_seconds: float
     status: str = "provisioning"
+    # Scripted drills own the results of all their cloud operations; the
+    # automatic policy must never resolve them behind the script's back.
+    auto_resolve_ops: bool = True
     current_attempt_id: Optional[str] = None
     bound_attempt_id: Optional[str] = None
     bound_volume_id: Optional[str] = None
@@ -146,6 +149,7 @@ class Drill:
             "bound_volume_id": self.bound_volume_id,
             "bound_zone": self.bound_zone,
             "failure_reason": self.failure_reason,
+            "auto_resolve_ops": self.auto_resolve_ops,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "attempts": [a.to_dict() for a in self.attempts],
@@ -187,6 +191,14 @@ class Store:
         if drill is None:
             raise DrillNotFound(drill_id)
         return drill
+
+    def drill_auto_resolve(self, drill_id: str) -> bool:
+        """Whether the cloud may auto-resolve this drill's operations.
+
+        Unknown drills (e.g. already reset) fall back to the automatic policy.
+        """
+        drill = self.drills.get(drill_id)
+        return True if drill is None else drill.auto_resolve_ops
 
     def list_drills(self) -> list[Drill]:
         return sorted(self.drills.values(), key=lambda d: d.created_at)
@@ -239,7 +251,19 @@ class Store:
         return {name: z.capacity_gib - z.held_gib for name, z in self.zones.items()}
 
     # ----------------------------------------------------------------- create
-    async def create_drill(self, payload: DrillCreate) -> Drill:
+    async def create_drill(
+        self,
+        payload: DrillCreate,
+        *,
+        auto_resolve_ops: bool = True,
+        preferred_zone: str | None = None,
+    ) -> Drill:
+        """Create a drill and reserve its first attempt.
+
+        ``preferred_zone`` pins the first attempt to an exact runnable zone
+        (used by the scripted scenario, which must start in the first zone);
+        it still fails with :class:`CapacityError` when that zone has no room.
+        """
         async with self.lock:
             unknown = [z for z in payload.zones if z not in self.zones]
             if unknown:
@@ -247,7 +271,20 @@ class Store:
             if len(set(payload.zones)) != len(payload.zones):
                 raise ValueError("zones must not contain duplicates")
             size = payload.size_gib
-            candidate = self._select_zone_locked(payload.zones, size, excluded=set())
+            if preferred_zone is not None:
+                if preferred_zone not in payload.zones:
+                    raise ValueError(
+                        f"preferred zone {preferred_zone!r} is not in the drill's zones"
+                    )
+                zone = self.zones.get(preferred_zone)
+                if zone is None or zone.held_gib + size > zone.capacity_gib:
+                    raise CapacityError(
+                        f"zone {preferred_zone} has no room for the first attempt",
+                        zone_free=self._free_map_locked(),
+                    )
+                candidate = preferred_zone
+            else:
+                candidate = self._select_zone_locked(payload.zones, size, excluded=set())
             if candidate is None:
                 raise CapacityError(
                     "no runnable zone has enough free capacity for this PVC",
@@ -270,9 +307,12 @@ class Store:
                     payload.create_timeout_seconds
                     or self.settings.create_timeout_seconds
                 ),
+                auto_resolve_ops=auto_resolve_ops,
             )
             self.drills[drill.id] = drill
-            attempt = self._reserve_attempt_locked(drill, candidate, reason="initial")
+            attempt = self._reserve_attempt_locked(
+                drill, candidate, reason="initial", auto_resolve=auto_resolve_ops
+            )
             drill.log(
                 "submitted",
                 {
@@ -287,7 +327,12 @@ class Store:
             return drill
 
     def _reserve_attempt_locked(
-        self, drill: Drill, zone_name: str, reason: str
+        self,
+        drill: Drill,
+        zone_name: str,
+        reason: str,
+        *,
+        auto_resolve: bool = True,
     ) -> Attempt:
         zone = self.zones[zone_name]
         if zone.held_gib + drill.size_gib > zone.capacity_gib:
@@ -305,7 +350,9 @@ class Store:
             reason=reason,
             create_op_id=None,
         )
-        op = self.cloud.start_create(zone_name, drill.size_gib)
+        op = self.cloud.start_create(
+            zone_name, drill.size_gib, auto_resolve=auto_resolve
+        )
         attempt.create_op_id = op.id
         drill.attempts.append(attempt)
         drill.current_attempt_id = attempt.id
@@ -315,7 +362,11 @@ class Store:
         return attempt
 
     async def start_failover(
-        self, drill_id: str, reason: str
+        self,
+        drill_id: str,
+        reason: str,
+        *,
+        auto_resolve: bool = True,
     ) -> Optional[Attempt]:
         """Reserve a new attempt in the next not-yet-tried runnable zone that
         currently has room. Returns None when no such zone exists."""
@@ -329,7 +380,9 @@ class Store:
             )
             if candidate is None:
                 return None
-            attempt = self._reserve_attempt_locked(drill, candidate, reason=reason)
+            attempt = self._reserve_attempt_locked(
+                drill, candidate, reason=reason, auto_resolve=auto_resolve
+            )
             drill.log(
                 "failover_started",
                 {

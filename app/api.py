@@ -222,6 +222,13 @@ async def late_switch_scenario(body: LateSwitchScenarioRequest, request: Request
         )
     try:
         drill, script = await run_late_switch_scenario(rt, body)
+    except CapacityError as exc:
+        raise ApiError(
+            409,
+            "NO_CAPACITY",
+            str(exc),
+            details={"zone_free_gib": exc.zone_free},
+        ) from exc
     except ValueError as exc:
         raise ApiError(400, "INVALID_SCENARIO", str(exc)) from exc
     return {"drill": drill, "script": script}
